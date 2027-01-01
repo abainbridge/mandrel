@@ -19,4 +19,6 @@ strict C11 compilation, stack frame size, and performance scaling.
 The search benchmarks scan `tests/sherlock.txt` and report throughput in MB/s
 using CPU time. One MB is 1,000,000 bytes. File loading, callback line indexing,
 and pattern compilation happen before the search timer starts. The callback
-rate uses the original file size, including line endings.
+rate uses the original file size, including line endings. The flat multiline
+and callback benchmarks report the count of non-overlapping `imm.*nse`
+matches in the full file.

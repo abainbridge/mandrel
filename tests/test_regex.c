@@ -296,33 +296,90 @@ static Text *index_lines(Text input, unsigned *line_count) {
 typedef struct {
     CompiledRegex *regex;
     const Text *lines;
+    const char *end;
     unsigned line_count;
+    unsigned first_line;
+    unsigned first_offset;
     unsigned requests;
-} CallbackSearch;
+    unsigned matches;
+    int use_callback;
+} CorpusSearch;
 
 static const char *get_performance_line(unsigned line, unsigned *length, void *data) {
-    CallbackSearch *search = data;
+    CorpusSearch *search = data;
     ++search->requests;
-    if (line > search->line_count) return NULL;
-    *length = search->lines[line - 1].length;
-    return search->lines[line - 1].bytes;
+    if (line > search->line_count - search->first_line) return NULL;
+    Text text = search->lines[search->first_line + line - 1];
+    unsigned offset = line == 1 ? search->first_offset : 0;
+    *length = text.length - offset;
+    return text.bytes + offset;
 }
 
-static void callback_search(void *data) {
-    CallbackSearch *search = data;
+static void search_all_matches(void *data) {
+    CorpusSearch *search = data;
+    search->first_line = 0;
+    search->first_offset = 0;
     search->requests = 0;
-    expect_status(regex_search_with_callback(search->regex, get_performance_line, search), 0);
-    assert(search->requests <= search->line_count + 1);
+    search->matches = 0;
+
+    for (;;) {
+        int result;
+        if (search->use_callback) {
+            result = regex_search_with_callback(search->regex, get_performance_line, search);
+        } else {
+            const char *start = search->lines[search->first_line].bytes + search->first_offset;
+            result = regex_search(search->regex, start, (unsigned)(search->end - start));
+        }
+        if (result != 1) {
+            expect_status(result, 0);
+            break;
+        }
+
+        // Capture locations are relative to the current search. Resume at
+        // the exclusive end so later matches on this line are still eligible.
+        RegexLocation end = g_regexCaptureGroups[0].end;
+        assert(end.line >= 1 && end.line <= search->line_count - search->first_line);
+        assert(end.column >= 1 && (end.line > 1 || end.column > 1));
+        if (end.line > 1) search->first_offset = 0;
+        search->first_line += end.line - 1;
+        search->first_offset += end.column - 1;
+        assert(search->first_offset <= search->lines[search->first_line].length);
+        ++search->matches;
+    }
+
+    if (search->use_callback) {
+        // A successful search can read ahead to the next line. On restart,
+        // both that line and the line containing the match can be requested again.
+        assert(search->requests <= search->line_count + 2 * search->matches + 1);
+    }
 }
 
-static void expect_callback_search_scales(Text corpus) {
+static void test_sherlock_match_counts(Text corpus) {
     unsigned line_count;
     Text *lines = index_lines(corpus, &line_count);
     assert(line_count >= 4);
-    CompiledRegex *regex = compile("\001");
-    CallbackSearch small = {.regex = regex, .lines = lines, .line_count = line_count / 4};
-    CallbackSearch large = {.regex = regex, .lines = lines, .line_count = line_count};
-    expect_linear_scaling(callback_search, &small, &large, corpus.length);
+    CompiledRegex *regex = compile("imm.*nse");
+    Text last_quarter_line = lines[line_count / 4 - 1];
+    CorpusSearch small = {
+        .regex = regex, .lines = lines, .line_count = line_count / 4,
+        .end = last_quarter_line.bytes + last_quarter_line.length
+    };
+    CorpusSearch large = {
+        .regex = regex, .lines = lines, .line_count = line_count,
+        .end = corpus.bytes + corpus.length
+    };
+
+    puts("  Flat multiline search, imm.*nse");
+    expect_linear_scaling(search_all_matches, &small, &large, corpus.length);
+    printf("  %u matches\n", large.matches);
+    unsigned small_matches = small.matches;
+    unsigned large_matches = large.matches;
+
+    puts("  Callback search, imm.*nse");
+    small.use_callback = large.use_callback = 1;
+    expect_linear_scaling(search_all_matches, &small, &large, corpus.length);
+    printf("  %u matches\n", large.matches);
+    assert(small.matches == small_matches && large.matches == large_matches);
     regex_free(regex);
     free(lines);
 }
@@ -333,8 +390,7 @@ static void test_sherlock_throughput(void) {
     Text corpus = {bytes, length};
     Text quarter = {bytes, length / 4};
 
-    puts("  Flat search, no match");
-    expect_flat_search_scales("\001", quarter, corpus, 0);
+    test_sherlock_match_counts(corpus);
 
     puts("  Single-line search, match at the end");
     char *small_line = make_single_line(quarter);
@@ -347,8 +403,6 @@ static void test_sherlock_throughput(void) {
     puts("  Flat search with quantifier backtracking, no match");
     expect_flat_search_scales("[A-Za-z]+\001", quarter, corpus, 0);
 
-    puts("  Callback search, no match");
-    expect_callback_search_scales(corpus);
     free(bytes);
 }
 
