@@ -315,6 +315,22 @@ static const char *get_performance_line(unsigned line, unsigned *length, void *d
     return text.bytes + offset;
 }
 
+static void test_literal_prefix_skips_failed_candidates(void) {
+    const char bytes[] = "immX\r\nimimmense\r\n";
+    const RegexCaptureGroup captures[] = {{{2, 3}, {2, 10}}};
+    expect_match("imm.*nse", bytes, 1, captures);
+
+    unsigned line_count;
+    Text *lines = index_lines((Text){bytes, sizeof(bytes) - 1}, &line_count);
+    CorpusSearch search = {
+        .regex = compile("imm.*nse"), .lines = lines, .line_count = line_count
+    };
+    expect_status(regex_search_with_callback(search.regex, get_performance_line, &search), 1);
+    expect_captures(1, captures);
+    regex_free(search.regex);
+    free(lines);
+}
+
 static void search_all_matches(void *data) {
     CorpusSearch *search = data;
     search->first_line = 0;
@@ -438,6 +454,7 @@ int main(void) {
     RUN(test_empty_repeat);
     RUN(test_nested_callback_search);
     RUN(test_crlf);
+    RUN(test_literal_prefix_skips_failed_candidates);
     RUN(test_backtracking_scales_with_repeat_length);
     RUN(test_sherlock_throughput);
     RUN(test_compile_scales_with_alternation_count);

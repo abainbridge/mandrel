@@ -143,6 +143,8 @@ typedef struct {
 struct CompiledRegex {
     size_t entry;
     int num_capture_groups;
+    unsigned prefix_length;
+    unsigned char prefix[8];
     Instruction code[];
 };
 
@@ -459,6 +461,16 @@ CompiledRegex *regex_compile(const char *pattern) {
     regex->code[root.end].next = emit(&parser, OP_MATCH);
     regex->num_capture_groups = parser.groups;
     regex->entry = root.start;
+
+    // Every candidate must pass these literal instructions before it can
+    // branch or backtrack. Newlines are handled by the text reader.
+    regex->prefix_length = 0;
+    const Instruction *instruction = &regex->code[root.start];
+    while (regex->prefix_length < sizeof(regex->prefix) && instruction->op == OP_LITERAL &&
+           instruction->value != '\r' && instruction->value != '\n') {
+        regex->prefix[regex->prefix_length++] = instruction->value;
+        instruction = &regex->code[instruction->next];
+    }
     return regex;
 }
 
@@ -589,9 +601,63 @@ static void clear_captures(void) {
     memset(g_regexCaptureGroups, 0, sizeof(g_regexCaptureGroups));
 }
 
+static const char *find_prefix(const CompiledRegex *regex, const char *text, size_t length) {
+    size_t suffix_length = regex->prefix_length - 1;
+    if (length <= suffix_length) return NULL;
+    if (!suffix_length) return memchr(text, regex->prefix[0], length);
+
+    const char *limit = text + length - suffix_length;
+    while (text < limit) {
+        const char *candidate = memchr(text, regex->prefix[0], (size_t)(limit - text));
+        if (!candidate) return NULL;
+        if (memcmp(candidate + 1, regex->prefix + 1, suffix_length) == 0) return candidate;
+        text = candidate + 1;
+    }
+    return NULL;
+}
+
+static int find_start_candidate(const CompiledRegex *regex, TextReader *reader,
+                                TextPosition *start) {
+    if (reader->callback) {
+        for (;;) {
+            const WindowBlock *line = get_line(reader, start->location.line);
+            if (!line->data) return 0;
+            unsigned offset = start->location.column - 1;
+            const char *candidate = find_prefix(regex, line->data + offset, line->length - offset);
+            if (candidate) {
+                start->location.column = (unsigned)(candidate - line->data) + 1;
+                return 1;
+            }
+
+            if (start->location.line == UINT_MAX) return 0;
+            ++start->location.line;
+            start->location.column = 1;
+        }
+    }
+
+    if (start->offset == reader->haystack_len) return 0;
+    const char *text = reader->haystack + start->offset;
+    const char *candidate = find_prefix(regex, text, reader->haystack_len - start->offset);
+    if (!candidate) return 0;
+
+    // Recover the public location by counting line breaks only after finding
+    // a candidate. LF accounts for both LF and CRLF.
+    while (text < candidate) {
+        const char *newline = memchr(text, '\n', (size_t)(candidate - text));
+        if (!newline) break;
+        ++start->location.line;
+        start->location.column = 1;
+        text = newline + 1;
+    }
+    start->location.column += (unsigned)(candidate - text);
+    start->offset = (unsigned)(candidate - reader->haystack);
+    return 1;
+}
+
 static int execute_search(const CompiledRegex *regex, TextReader *reader) {
     TextPosition start = {.location = {1, 1}};
     for (;;) {
+        if (regex->prefix_length && !find_start_candidate(regex, reader, &start)) break;
         RegexCaptureGroup captures[8] = {0};
         captures[0].start = start.location;
         int result = match_at(regex, reader, start, captures);
@@ -607,12 +673,11 @@ static int execute_search(const CompiledRegex *regex, TextReader *reader) {
         }
 
         int c = text_get_char(reader, start);
-        if (c < 0) {
-            clear_captures();
-            return 0;
-        }
+        if (c < 0) break;
         text_advance(reader, &start, c);
     }
+    clear_captures();
+    return 0;
 }
 
 static void reset_search_results(void) {
