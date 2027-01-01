@@ -51,12 +51,14 @@ CompiledRegex *regex_compile(const char *pattern);
 void regex_free(CompiledRegex *regex);
 
 // Returns 1 on match, 0 on no match, <0 on error (e.g., stack overflow).
+// Treats LF and CRLF as line breaks. A lone CR is a literal byte.
 // Populates g_regexCaptureGroups and g_regexNumCaptureGroups, as described above.
 int regex_search(const CompiledRegex *regex, char const *haystack, unsigned haystack_len);
 
 // Same as regex_search, except that instead of providing a single haystack,
 // a callback is passed. The regex engine calls the callback to read each
-// line of the haystack.
+// line of the haystack. The callback line numbers start at 1, and the
+// engine inserts a newline between consecutive lines.
 int regex_search_with_callback(const CompiledRegex *regex,
     RegexGetLineCallback callback,
     void *user_data);

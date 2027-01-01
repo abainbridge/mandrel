@@ -28,723 +28,617 @@
 // Here is the header file containing the public interface:
 
 #include "regex.h"
+#include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdarg.h>
-#include <ctype.h>
 
-// Globals required by public interface
 RegexCaptureGroup g_regexCaptureGroups[8];
-int g_regexNumCaptureGroups = 0;
+int g_regexNumCaptureGroups;
 
-// Internal static error buffer (128 bytes)
 static char s_error_buf[128];
 
-static void set_error(const char *fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(s_error_buf, sizeof(s_error_buf), fmt, args);
-    va_end(args);
+static void set_error(const char *message) {
+    snprintf(s_error_buf, sizeof(s_error_buf), "%s", message);
 }
 
 char const *regex_get_error(void) {
     return s_error_buf;
 }
 
-// ============================================================================
-// Text Reader & Sliding Window (128 Blocks)
-// ============================================================================
-
 #define WINDOW_SIZE 128
 
 typedef struct {
-    unsigned line_num;
-    unsigned len;
-    const char *ptr;
-    int valid;
+    unsigned line;
+    unsigned length;
+    const char *data;
 } WindowBlock;
 
 typedef struct {
     RegexGetLineCallback callback;
     void *user_data;
-
-    // For flat haystack searches
     const char *haystack;
     unsigned haystack_len;
-
     WindowBlock window[WINDOW_SIZE];
 } TextReader;
 
-static void text_reader_init_callback(TextReader *tr, RegexGetLineCallback cb, void *user_data) {
-    tr->callback = cb;
-    tr->user_data = user_data;
-    tr->haystack = NULL;
-    tr->haystack_len = 0;
-    memset(tr->window, 0, sizeof(tr->window));
-}
+typedef struct {
+    RegexLocation location;
+    unsigned offset;
+} TextPosition;
 
-static void text_reader_init_haystack(TextReader *tr, const char *haystack, unsigned len) {
-    tr->callback = NULL;
-    tr->user_data = NULL;
-    tr->haystack = haystack;
-    tr->haystack_len = len;
-    memset(tr->window, 0, sizeof(tr->window));
-}
-
-static const char *text_reader_get_line(TextReader *tr, unsigned line_num, unsigned *len_out) {
-    unsigned slot = line_num % WINDOW_SIZE;
-    if (tr->window[slot].valid && tr->window[slot].line_num == line_num) {
-        *len_out = tr->window[slot].len;
-        return tr->window[slot].ptr;
+static const WindowBlock *get_line(TextReader *reader, unsigned line) {
+    WindowBlock *block = &reader->window[line % WINDOW_SIZE];
+    if (block->line != line) {
+        block->line = line;
+        block->length = 0;
+        block->data = reader->callback(line, &block->length, reader->user_data);
     }
+    return block;
+}
 
-    {
-        const char *line_ptr = NULL;
-        unsigned line_len = 0;
-
-        if (tr->callback) {
-            line_ptr = tr->callback(line_num, &line_len, tr->user_data);
+static int text_get_char(TextReader *reader, TextPosition pos) {
+    if (reader->callback) {
+        const WindowBlock *line = get_line(reader, pos.location.line);
+        if (!line->data) return -1;
+        if (pos.location.column <= line->length) {
+            return (unsigned char)line->data[pos.location.column - 1];
         }
-        else {
-            // Scan flat haystack for line_num (1-indexed)
-            unsigned cur_line = 1;
-            unsigned idx = 0;
-            while (cur_line < line_num && idx < tr->haystack_len) {
-                if (tr->haystack[idx] == '\n') {
-                    cur_line++;
-                }
-                idx++;
-            }
-            if (cur_line == line_num && idx <= tr->haystack_len) {
-                line_ptr = &tr->haystack[idx];
-                {
-                    unsigned start_idx = idx;
-                    while (idx < tr->haystack_len && tr->haystack[idx] != '\n' && tr->haystack[idx] != '\r') {
-                        idx++;
-                    }
-                    line_len = idx - start_idx;
-                }
-            }
-            else {
-                return NULL;
-            }
+        if (pos.location.line < UINT_MAX && get_line(reader, pos.location.line + 1)->data) {
+            return '\n';
         }
+        return -1;
+    }
 
-        if (!line_ptr) return NULL;
+    if (pos.offset == reader->haystack_len) return -1;
+    int c = (unsigned char)reader->haystack[pos.offset];
+    if (c == '\r' && pos.offset + 1 < reader->haystack_len &&
+        reader->haystack[pos.offset + 1] == '\n') {
+        return '\n';
+    }
+    return c;
+}
 
-        tr->window[slot].line_num = line_num;
-        tr->window[slot].ptr = line_ptr;
-        tr->window[slot].len = line_len;
-        tr->window[slot].valid = 1;
-
-        *len_out = line_len;
-        return line_ptr;
+static void text_advance(TextReader *reader, TextPosition *pos, int c) {
+    if (!reader->callback) {
+        // The reader presents CRLF as one newline.
+        if (c == '\n' && reader->haystack[pos->offset] == '\r') ++pos->offset;
+        ++pos->offset;
+    }
+    if (c == '\n') {
+        ++pos->location.line;
+        pos->location.column = 1;
+    } else {
+        ++pos->location.column;
     }
 }
 
-// ============================================================================
-// Text Position & Character Navigation
-// ============================================================================
-
-static int text_get_char(TextReader *tr, RegexLocation pos) {
-    unsigned line_len = 0;
-    const char *line = text_reader_get_line(tr, pos.line, &line_len);
-    if (!line) return -1; // EOF
-
-    if (pos.column <= line_len) {
-        return (unsigned char)line[pos.column - 1];
-    }
-    else if (pos.column == line_len + 1) {
-        return '\n'; // Implicit newline at end of line
-    }
-    return -1;
-}
-
-static int text_pos_advance(TextReader *tr, RegexLocation *pos) {
-    unsigned line_len = 0;
-    const char *line = text_reader_get_line(tr, pos->line, &line_len);
-    if (!line) return 0;
-
-    if (pos->column <= line_len + 1) {
-        pos->column++;
-        // If we moved past the newline, advance to next line column 1
-        if (pos->column > line_len + 1) {
-            unsigned next_len = 0;
-            const char *next_line = text_reader_get_line(tr, pos->line + 1, &next_len);
-            if (!next_line) {
-                return 0; // End of text
-            }
-            pos->line++;
-            pos->column = 1;
-        }
-        return 1;
-    }
-    return 0;
-}
-
-// ============================================================================
-// Abstract Syntax Tree (AST) & Parser
-// ============================================================================
-
+// The parser emits a graph of instructions. Each fragment has one exit
+// whose successor is filled in by the enclosing expression.
 typedef enum {
-    NODE_LITERAL,
-    NODE_ANY,
-    NODE_CLASS,
-    NODE_CONCAT,
-    NODE_ALT,
-    NODE_STAR,
-    NODE_PLUS,
-    NODE_OPT,
-    NODE_GROUP
-} NodeType;
+    OP_LITERAL,
+    OP_ANY,
+    OP_CLASS,
+    OP_JUMP,
+    OP_SPLIT,
+    OP_REPEAT,
+    OP_REPEAT_END,
+    OP_CAPTURE_START,
+    OP_CAPTURE_END,
+    OP_MATCH
+} OpCode;
 
-typedef struct ASTNode ASTNode;
+#define NO_TARGET SIZE_MAX
 
-struct ASTNode {
-    NodeType type;
-    int group_index;
-    char literal_char;
-    int negate_class;
-    unsigned char class_bits[32]; // 256 bits for Latin-1
-    ASTNode *left;
-    ASTNode *right;
-};
+typedef struct {
+    OpCode op;
+    size_t next;
+    size_t alternate;
+    unsigned char value;
+    unsigned char class_bits[32];
+} Instruction;
 
 struct CompiledRegex {
-    ASTNode *root;
-    char const *pattern;
+    size_t entry;
     int num_capture_groups;
+    Instruction code[];
 };
 
-static ASTNode *make_node(NodeType type, ASTNode *left, ASTNode *right) {
-    ASTNode *n = (ASTNode *)calloc(1, sizeof(ASTNode));
-    if (!n) return NULL;
-    n->type = type;
-    n->left = left;
-    n->right = right;
-    return n;
+typedef struct {
+    const unsigned char *cursor;
+    Instruction *code;
+    size_t count;
+    int groups;
+} Parser;
+
+typedef struct {
+    size_t start;
+    size_t end;
+} Fragment;
+
+static const Fragment INVALID_FRAGMENT = {NO_TARGET, NO_TARGET};
+
+static size_t emit(Parser *parser, OpCode op) {
+    size_t index = parser->count++;
+    parser->code[index] = (Instruction){
+        .op = op, .next = NO_TARGET, .alternate = NO_TARGET
+    };
+    return index;
 }
 
-static ASTNode *make_literal_node(char c) {
-    ASTNode *n = make_node(NODE_LITERAL, NULL, NULL);
-    if (n) n->literal_char = c;
-    return n;
+static Fragment one_instruction(size_t index) {
+    return (Fragment){index, index};
 }
 
-static void set_bit(unsigned char *bits, int c) {
-    bits[c >> 3] |= (1 << (c & 7));
+static void set_bit(unsigned char *bits, unsigned c) {
+    bits[c >> 3] |= 1u << (c & 7);
 }
 
-static int test_bit(const unsigned char *bits, int c) {
-    if (c < 0 || c > 255) return 0;
-    return (bits[c >> 3] & (1 << (c & 7))) != 0;
+static int test_bit(const unsigned char *bits, unsigned c) {
+    return (bits[c >> 3] & (1u << (c & 7))) != 0;
 }
 
-static void add_digit_class(unsigned char *bits) {
-    int c;
-    for (c = '0'; c <= '9'; c++) set_bit(bits, c);
+static void add_range(unsigned char *bits, unsigned first, unsigned last) {
+    for (unsigned c = first; c <= last; ++c) set_bit(bits, c);
 }
 
-static void add_word_class(unsigned char *bits) {
-    int c;
-    for (c = 'a'; c <= 'z'; c++) set_bit(bits, c);
-    for (c = 'A'; c <= 'Z'; c++) set_bit(bits, c);
-    for (c = '0'; c <= '9'; c++) set_bit(bits, c);
-    set_bit(bits, '_');
+static int add_escape_class(unsigned char *bits, unsigned char escape) {
+    unsigned char members[32] = {0};
+    switch (escape) {
+    case 'd':
+    case 'D':
+        add_range(members, '0', '9');
+        break;
+    case 'w':
+    case 'W':
+        add_range(members, '0', '9');
+        add_range(members, 'A', 'Z');
+        add_range(members, 'a', 'z');
+        set_bit(members, '_');
+        break;
+    case 's':
+    case 'S':
+        set_bit(members, ' ');
+        set_bit(members, '\t');
+        set_bit(members, '\n');
+        set_bit(members, '\r');
+        set_bit(members, '\f');
+        set_bit(members, '\v');
+        break;
+    default:
+        return 0;
+    }
+
+    int negate = escape == 'D' || escape == 'W' || escape == 'S';
+    for (size_t i = 0; i < sizeof(members); ++i) {
+        bits[i] |= negate ? (unsigned char)~members[i] : members[i];
+    }
+    return 1;
 }
 
-static void add_space_class(unsigned char *bits) {
-    set_bit(bits, ' ');
-    set_bit(bits, '\t');
-    set_bit(bits, '\n');
-    set_bit(bits, '\r');
-    set_bit(bits, '\f');
-    set_bit(bits, '\v');
+static unsigned char escaped_literal(unsigned char escape) {
+    switch (escape) {
+    case 'a': return '\a';
+    case 'e': return 27;
+    case 'f': return '\f';
+    case 'n': return '\n';
+    case 'r': return '\r';
+    case 't': return '\t';
+    case 'v': return '\v';
+    default: return escape;
+    }
 }
 
-// Forward declarations
-static void free_node_tree(ASTNode *node);
-static ASTNode *parse_alt(const char **p, int *group_count);
-static ASTNode *parse_concat(const char **p, int *group_count);
-static ASTNode *parse_quantified(const char **p, int *group_count);
-static ASTNode *parse_atom(const char **p, int *group_count);
+static Fragment parse_alt(Parser *parser);
 
-static ASTNode *parse_atom(const char **p, int *group_count) {
-    if (!**p) return NULL;
+static Fragment parse_class(Parser *parser) {
+    size_t index = emit(parser, OP_CLASS);
+    Instruction *instruction = &parser->code[index];
+    if (*parser->cursor == '^') {
+        instruction->value = 1;
+        ++parser->cursor;
+    }
 
-    if (**p == '(') {
-        ASTNode *sub;
-        ASTNode *node;
-        int cur_group;
+    // A closing bracket in the first position is a literal.
+    if (*parser->cursor == ']') {
+        set_bit(instruction->class_bits, *parser->cursor++);
+    }
 
-        (*p)++;
-        (*group_count)++;
-        if (*group_count > 7) {
+    while (*parser->cursor && *parser->cursor != ']') {
+        unsigned char first = *parser->cursor++;
+        if (first == '\\') {
+            if (!*parser->cursor) break;
+            first = *parser->cursor++;
+            if (add_escape_class(instruction->class_bits, first)) continue;
+            first = escaped_literal(first);
+        }
+
+        unsigned char last = first;
+        if (parser->cursor[0] == '-' && parser->cursor[1] && parser->cursor[1] != ']') {
+            ++parser->cursor;
+            last = *parser->cursor++;
+            if (last == '\\') {
+                if (!*parser->cursor) break;
+                last = *parser->cursor++;
+                if (last && strchr("dDwWsS", last)) {
+                    set_error("Character class escape cannot end a range.");
+                    return INVALID_FRAGMENT;
+                }
+                last = escaped_literal(last);
+            }
+            if (last < first) {
+                set_error("Character class range is out of order.");
+                return INVALID_FRAGMENT;
+            }
+        }
+        add_range(instruction->class_bits, first, last);
+    }
+
+    if (*parser->cursor != ']') {
+        set_error("Unterminated character class.");
+        return INVALID_FRAGMENT;
+    }
+    ++parser->cursor;
+    return one_instruction(index);
+}
+
+static Fragment parse_atom(Parser *parser) {
+    unsigned char c = *parser->cursor++;
+    switch (c) {
+    case '(': {
+        if (parser->groups == 7) {
             set_error("Too many capture groups (max 7 allowed).");
-            return NULL;
+            return INVALID_FRAGMENT;
         }
-        cur_group = *group_count;
-        sub = parse_alt(p, group_count);
-        if (!sub) return NULL;
-        if (**p != ')') {
-            set_error("Unmatched parenthesis.");
-            free_node_tree(sub);
-            return NULL;
+        unsigned char group = (unsigned char)++parser->groups;
+        Fragment sub = parse_alt(parser);
+        if (sub.start == NO_TARGET) return sub;
+        if (*parser->cursor != ')') {
+            set_error("Unmatched opening parenthesis.");
+            return INVALID_FRAGMENT;
         }
-        (*p)++;
-        node = make_node(NODE_GROUP, sub, NULL);
-        node->group_index = cur_group;
-        return node;
-    }
+        ++parser->cursor;
 
-    if (**p == '.') {
-        (*p)++;
-        return make_node(NODE_ANY, NULL, NULL);
+        size_t start = emit(parser, OP_CAPTURE_START);
+        size_t end = emit(parser, OP_CAPTURE_END);
+        parser->code[start].value = parser->code[end].value = group;
+        parser->code[start].next = sub.start;
+        parser->code[sub.end].next = end;
+        return (Fragment){start, end};
     }
-
-    if (**p == '[') {
-        ASTNode *n;
-        (*p)++;
-        n = make_node(NODE_CLASS, NULL, NULL);
-        if (!n) return NULL;
-        if (**p == '^') {
-            n->negate_class = 1;
-            (*p)++;
-        }
-        while (**p && **p != ']') {
-            if (**p == '\\') {
-                char esc;
-                (*p)++;
-                if (!**p) {
-                    set_error("Unterminated character class.");
-                    free(n);
-                    return NULL;
-                }
-                esc = *(*p)++;
-                if (esc == 'd') add_digit_class(n->class_bits);
-                else if (esc == 'w') add_word_class(n->class_bits);
-                else if (esc == 's') add_space_class(n->class_bits);
-                else if (esc == 'D') {
-                    int i;
-                    for (i = 0; i < 256; i++) if (!((i >= '0' && i <= '9'))) set_bit(n->class_bits, i);
-                }
-                else if (esc == 'W') {
-                    int i;
-                    for (i = 0; i < 256; i++) if (!((i >= 'a' && i <= 'z') || (i >= 'A' && i <= 'Z') || (i >= '0' && i <= '9') || i == '_')) set_bit(n->class_bits, i);
-                }
-                else if (esc == 'S') {
-                    int i;
-                    for (i = 0; i < 256; i++) if (!(i == ' ' || i == '\t' || i == '\n' || i == '\r' || i == '\f' || i == '\v')) set_bit(n->class_bits, i);
-                }
-                else {
-                    set_bit(n->class_bits, (unsigned char)esc);
-                }
-            }
-            else if (**p && (*p)[1] == '-' && (*p)[2] && (*p)[2] != ']') {
-                unsigned char start = **p;
-                unsigned char end = (*p)[2];
-                int i;
-                *p += 3;
-                for (i = start; i <= end; i++) set_bit(n->class_bits, i);
-            }
-            else {
-                set_bit(n->class_bits, (unsigned char)**p);
-                (*p)++;
-            }
-        }
-        if (**p == ']') (*p)++;
-        else {
-            set_error("Unterminated character class.");
-            free(n);
-            return NULL;
-        }
-        return n;
-    }
-
-    if (**p == '\\') {
-        char esc;
-        (*p)++;
-        if (!**p) {
+    case '.':
+        return one_instruction(emit(parser, OP_ANY));
+    case '[':
+        return parse_class(parser);
+    case '*':
+    case '+':
+    case '?':
+        set_error("Quantifier has no preceding atom or follows another quantifier.");
+        return INVALID_FRAGMENT;
+    case '\\': {
+        if (!*parser->cursor) {
             set_error("Trailing backslash.");
-            return NULL;
+            return INVALID_FRAGMENT;
         }
-        esc = *(*p)++;
-        if (esc == 'd') {
-            ASTNode *n = make_node(NODE_CLASS, NULL, NULL);
-            if (n) add_digit_class(n->class_bits);
-            return n;
+        c = *parser->cursor++;
+        size_t index = emit(parser, OP_CLASS);
+        Instruction *instruction = &parser->code[index];
+        if (!add_escape_class(instruction->class_bits, c)) {
+            instruction->op = OP_LITERAL;
+            instruction->value = escaped_literal(c);
         }
-        else if (esc == 'D') {
-            ASTNode *n = make_node(NODE_CLASS, NULL, NULL);
-            if (n) {
-                add_digit_class(n->class_bits);
-                n->negate_class = 1;
-            }
-            return n;
-        }
-        else if (esc == 'w') {
-            ASTNode *n = make_node(NODE_CLASS, NULL, NULL);
-            if (n) add_word_class(n->class_bits);
-            return n;
-        }
-        else if (esc == 'W') {
-            ASTNode *n = make_node(NODE_CLASS, NULL, NULL);
-            if (n) {
-                add_word_class(n->class_bits);
-                n->negate_class = 1;
-            }
-            return n;
-        }
-        else if (esc == 's') {
-            ASTNode *n = make_node(NODE_CLASS, NULL, NULL);
-            if (n) add_space_class(n->class_bits);
-            return n;
-        }
-        else if (esc == 'S') {
-            ASTNode *n = make_node(NODE_CLASS, NULL, NULL);
-            if (n) {
-                add_space_class(n->class_bits);
-                n->negate_class = 1;
-            }
-            return n;
-        }
-        return make_literal_node(esc);
+        return one_instruction(index);
     }
-
-    {
-        char c = *(*p)++;
-        return make_literal_node(c);
+    default: {
+        size_t index = emit(parser, OP_LITERAL);
+        parser->code[index].value = c;
+        return one_instruction(index);
+    }
     }
 }
 
-static ASTNode *parse_quantified(const char **p, int *group_count) {
-    ASTNode *atom = parse_atom(p, group_count);
-    if (!atom) return NULL;
+static Fragment parse_quantified(Parser *parser) {
+    Fragment atom = parse_atom(parser);
+    if (atom.start == NO_TARGET) return atom;
 
-    if (**p == '*') {
-        (*p)++;
-        return make_node(NODE_STAR, atom, NULL);
+    unsigned char quantifier = *parser->cursor;
+    if (quantifier != '*' && quantifier != '+' && quantifier != '?') return atom;
+    ++parser->cursor;
+
+    size_t end = emit(parser, OP_JUMP);
+    size_t choice = emit(parser, quantifier == '?' ? OP_SPLIT : OP_REPEAT);
+    parser->code[choice].next = atom.start;
+    parser->code[choice].alternate = end;
+
+    if (quantifier == '?') {
+        parser->code[atom.end].next = end;
+        return (Fragment){choice, end};
     }
-    else if (**p == '+') {
-        (*p)++;
-        return make_node(NODE_PLUS, atom, NULL);
+
+    size_t repeat_end = emit(parser, OP_REPEAT_END);
+    parser->code[atom.end].next = repeat_end;
+    parser->code[repeat_end].next = choice;
+    parser->code[repeat_end].alternate = end;
+
+    // For +, enter the same body once before offering the exit branch.
+    size_t start = choice;
+    if (quantifier == '+') {
+        start = emit(parser, OP_REPEAT);
+        parser->code[start].next = atom.start;
     }
-    else if (**p == '?') {
-        (*p)++;
-        return make_node(NODE_OPT, atom, NULL);
-    }
-    return atom;
+    return (Fragment){start, end};
 }
 
-static ASTNode *parse_concat(const char **p, int *group_count) {
-    ASTNode *left = NULL;
-    while (**p && **p != ')' && **p != '|') {
-        ASTNode *atom = parse_quantified(p, group_count);
-        if (!atom) {
-            if (left) free_node_tree(left);
-            return NULL;
-        }
-        if (!left) {
-            left = atom;
-        }
-        else {
-            left = make_node(NODE_CONCAT, left, atom);
-        }
+static Fragment parse_concat(Parser *parser) {
+    if (!*parser->cursor || *parser->cursor == ')' || *parser->cursor == '|') {
+        return one_instruction(emit(parser, OP_JUMP));
     }
-    return left;
+    Fragment concat = parse_quantified(parser);
+    while (concat.start != NO_TARGET && *parser->cursor &&
+           *parser->cursor != ')' && *parser->cursor != '|') {
+        Fragment right = parse_quantified(parser);
+        if (right.start == NO_TARGET) return right;
+        parser->code[concat.end].next = right.start;
+        concat.end = right.end;
+    }
+    return concat;
 }
 
-static ASTNode *parse_alt(const char **p, int *group_count) {
-    ASTNode *left = parse_concat(p, group_count);
-    if (!left) return NULL;
+static Fragment parse_alt(Parser *parser) {
+    Fragment branch = parse_concat(parser);
+    if (branch.start == NO_TARGET || *parser->cursor != '|') return branch;
 
-    while (**p == '|') {
-        (*p)++;
-        {
-            ASTNode *right = parse_concat(p, group_count);
-            if (!right) {
-                free_node_tree(left);
-                return NULL;
-            }
-            left = make_node(NODE_ALT, left, right);
-        }
+    size_t end = emit(parser, OP_JUMP);
+    size_t entry = emit(parser, OP_SPLIT);
+    size_t choice = entry;
+    for (;;) {
+        parser->code[choice].next = branch.start;
+        parser->code[branch.end].next = end;
+        ++parser->cursor;
+        branch = parse_concat(parser);
+        if (branch.start == NO_TARGET) return branch;
+        if (*parser->cursor != '|') break;
+
+        size_t next_choice = emit(parser, OP_SPLIT);
+        parser->code[choice].alternate = next_choice;
+        choice = next_choice;
     }
-    return left;
-}
-
-static void free_node_tree(ASTNode *node) {
-    if (!node) return;
-    free_node_tree(node->left);
-    free_node_tree(node->right);
-    free(node);
+    parser->code[choice].alternate = branch.start;
+    parser->code[branch.end].next = end;
+    return (Fragment){entry, end};
 }
 
 CompiledRegex *regex_compile(const char *pattern) {
-    int group_count = 0;
-    const char *p;
-    ASTNode *root;
-    CompiledRegex *compiled;
-
+    s_error_buf[0] = '\0';
     if (!pattern) {
         set_error("Null pattern provided.");
         return NULL;
     }
-    p = pattern;
-    root = parse_alt(&p, &group_count);
-    if (!root) return NULL;
 
-    compiled = (CompiledRegex *)malloc(sizeof(CompiledRegex));
-    if (!compiled) {
-        free_node_tree(root);
+    // Start with room for an empty branch and OP_MATCH. Each byte can
+    // emit one instruction, with extra space for branches and repetitions.
+    size_t capacity = 2;
+    size_t max_capacity = (SIZE_MAX - sizeof(CompiledRegex)) / sizeof(Instruction);
+    for (const char *p = pattern; *p; ++p) {
+        size_t count = 1;
+        switch (*p) {
+        case '(':
+        case '?':
+            count = 2;
+            break;
+        case '|':
+        case '*':
+            count = 3;
+            break;
+        case '+':
+            count = 4;
+            break;
+        }
+        if (count > max_capacity - capacity) {
+            set_error("Pattern is too large.");
+            return NULL;
+        }
+        capacity += count;
+    }
+
+    CompiledRegex *regex = malloc(sizeof(*regex) + capacity * sizeof(Instruction));
+    if (!regex) {
         set_error("Memory allocation failed.");
         return NULL;
     }
-    compiled->root = root;
-    compiled->pattern = strdup(pattern);
-    compiled->num_capture_groups = group_count;
-    return compiled;
+
+    Parser parser = {.cursor = (const unsigned char *)pattern, .code = regex->code};
+    Fragment root = parse_alt(&parser);
+    if (root.start == NO_TARGET || *parser.cursor) {
+        if (root.start != NO_TARGET) set_error("Unmatched closing parenthesis.");
+        free(regex);
+        return NULL;
+    }
+    regex->code[root.end].next = emit(&parser, OP_MATCH);
+    regex->num_capture_groups = parser.groups;
+    regex->entry = root.start;
+    return regex;
 }
 
 void regex_free(CompiledRegex *regex) {
-    if (!regex) return;
-    free_node_tree(regex->root);
     free(regex);
 }
 
-// ============================================================================
-// Backtracking Match Engine
-// ============================================================================
+typedef enum {
+    SAVE_CHOICE,
+    SAVE_REPEAT,
+    SAVE_CAPTURE_START,
+    SAVE_CAPTURE_END
+} StackEntryType;
 
-#define MAX_RECURSION_DEPTH 250
+typedef struct {
+    size_t target;
+    TextPosition pos;
+    unsigned repeat;
+    StackEntryType type;
+} StackEntry;
 
-static int match_node(TextReader *tr, const ASTNode *node, RegexLocation *pos, RegexCaptureGroup *groups, int depth);
+#define NO_REPEAT UINT_MAX
+#define STACK_CAPACITY ((16 * 1024) / sizeof(StackEntry))
+static StackEntry s_stack[STACK_CAPACITY];
+static unsigned s_stack_reserved;
 
-static int match_quantified_internal(TextReader *tr, const ASTNode *sub, const ASTNode *right_cont, RegexLocation *pos, RegexCaptureGroup *groups, int depth, int min_matches, int allow_multiple) {
-    RegexLocation pos_history[128];
-    RegexCaptureGroup group_history[128][8];
-    int count = 0;
-    int i;
-
-    pos_history[0] = *pos;
-    memcpy(group_history[0], groups, sizeof(group_history[0]));
-
-    while (count < 127) {
-        RegexLocation next_pos = pos_history[count];
-        RegexCaptureGroup temp_groups[8];
-        int res;
-
-        memcpy(temp_groups, group_history[count], sizeof(temp_groups));
-        res = match_node(tr, sub, &next_pos, temp_groups, depth + 1);
-        if (res <= 0) break;
-        if (next_pos.line == pos_history[count].line && next_pos.column == pos_history[count].column) {
-            break; // Prevent infinite loops on zero-width matches
-        }
-        count++;
-        pos_history[count] = next_pos;
-        memcpy(group_history[count], temp_groups, sizeof(temp_groups));
-        if (!allow_multiple) break;
-    }
-
-    if (count < min_matches) {
-        return 0;
-    }
-
-    for (i = count; i >= min_matches; i--) {
-        RegexLocation test_pos = pos_history[i];
-        RegexCaptureGroup test_groups[8];
-        int res;
-
-        memcpy(test_groups, group_history[i], sizeof(test_groups));
-        if (right_cont) {
-            res = match_node(tr, right_cont, &test_pos, test_groups, depth + 1);
-        }
-        else {
-            res = 1;
-        }
-        if (res < 0) return res;
-        if (res > 0) {
-            *pos = test_pos;
-            memcpy(groups, test_groups, sizeof(groups));
-            return 1;
-        }
-    }
-
-    return 0;
+static int push_entry(unsigned *used, StackEntry entry) {
+    if (*used == STACK_CAPACITY) return 0;
+    s_stack[(*used)++] = entry;
+    return 1;
 }
 
-static int match_node(TextReader *tr, const ASTNode *node, RegexLocation *pos, RegexCaptureGroup *groups, int depth) {
-    if (depth > MAX_RECURSION_DEPTH) {
-        return -2;
-    }
-    if (!node) return 1;
+static int match_at(const CompiledRegex *regex, TextReader *reader, TextPosition pos,
+                    RegexCaptureGroup *captures) {
+    size_t pc = regex->entry;
+    const unsigned base = s_stack_reserved;
+    unsigned used = base;
+    unsigned repeat = NO_REPEAT;
 
-    switch (node->type) {
-    case NODE_LITERAL: {
-                           int c = text_get_char(tr, *pos);
-                           if (c == (unsigned char)node->literal_char) {
-                               return text_pos_advance(tr, pos);
-                           }
-                           return 0;
-    }
-    case NODE_ANY: {
-                       int c = text_get_char(tr, *pos);
-                       if (c != -1 && c != '\n') {
-                           return text_pos_advance(tr, pos);
-                       }
-                       return 0;
-    }
-    case NODE_CLASS: {
-                         int c = text_get_char(tr, *pos);
-                         int matches;
-                         if (c == -1) return 0;
-                         matches = test_bit(node->class_bits, c);
-                         if (node->negate_class) matches = !matches;
-                         if (matches) {
-                             return text_pos_advance(tr, pos);
-                         }
-                         return 0;
-    }
-    case NODE_CONCAT: {
-                          if (node->left->type == NODE_STAR || node->left->type == NODE_PLUS || node->left->type == NODE_OPT) {
-                              int min_m = (node->left->type == NODE_PLUS) ? 1 : 0;
-                              int allow_m = (node->left->type == NODE_OPT) ? 0 : 1;
-                              return match_quantified_internal(tr, node->left->left, node->right, pos, groups, depth, min_m, allow_m);
-                          }
-                          else {
-                              RegexLocation saved_pos = *pos;
-                              RegexCaptureGroup saved_groups[8];
-                              int res;
-                              memcpy(saved_groups, groups, sizeof(saved_groups));
-
-                              res = match_node(tr, node->left, pos, groups, depth + 1);
-                              if (res < 0) return res;
-                              if (res > 0) {
-                                  res = match_node(tr, node->right, pos, groups, depth + 1);
-                                  if (res < 0) return res;
-                                  if (res > 0) return 1;
-                              }
-                              *pos = saved_pos;
-                              memcpy(groups, saved_groups, sizeof(saved_groups));
-                              return 0;
-                          }
-    }
-    case NODE_ALT: {
-                       RegexLocation saved_pos = *pos;
-                       RegexCaptureGroup saved_groups[8];
-                       int res;
-                       memcpy(saved_groups, groups, sizeof(saved_groups));
-
-                       res = match_node(tr, node->left, pos, groups, depth + 1);
-                       if (res < 0) return res;
-                       if (res > 0) return 1;
-
-                       *pos = saved_pos;
-                       memcpy(groups, saved_groups, sizeof(saved_groups));
-
-                       res = match_node(tr, node->right, pos, groups, depth + 1);
-                       if (res < 0) return res;
-                       if (res > 0) return 1;
-
-                       return 0;
-    }
-    case NODE_STAR:
-        return match_quantified_internal(tr, node->left, NULL, pos, groups, depth, 0, 1);
-    case NODE_PLUS:
-        return match_quantified_internal(tr, node->left, NULL, pos, groups, depth, 1, 1);
-    case NODE_OPT:
-        return match_quantified_internal(tr, node->left, NULL, pos, groups, depth, 0, 0);
-    case NODE_GROUP: {
-                         int g_idx = node->group_index;
-                         RegexLocation start_pos = *pos;
-                         int res = match_node(tr, node->left, pos, groups, depth + 1);
-                         if (res < 0) return res;
-                         if (res > 0) {
-                             if (g_idx >= 0 && g_idx < 8) {
-                                 groups[g_idx].start = start_pos;
-                                 groups[g_idx].end = *pos;
-                             }
-                             return 1;
-                         }
-                         return 0;
-    }
-    }
-    return 0;
-}
-
-static int execute_search(const CompiledRegex *regex, TextReader *tr) {
-    RegexLocation start_pos;
-    start_pos.line = 1;
-    start_pos.column = 1;
-
-    while (1) {
-        unsigned dummy_len = 0;
-        unsigned line_len;
-        RegexLocation cur_pos;
-        RegexCaptureGroup local_groups[8];
-        int match_res;
-
-        if (!text_reader_get_line(tr, start_pos.line, &dummy_len)) {
+    for (;;) {
+        const Instruction *instruction = &regex->code[pc];
+        switch (instruction->op) {
+        case OP_LITERAL:
+        case OP_ANY:
+        case OP_CLASS: {
+            // A line callback can perform a nested search. Keep the frames
+            // it needs above the frames that are still live in this match.
+            s_stack_reserved = used;
+            int c = text_get_char(reader, pos);
+            s_stack_reserved = base;
+            if (c < 0) goto backtrack;
+            if (instruction->op == OP_LITERAL && c != instruction->value) goto backtrack;
+            if (instruction->op == OP_ANY && c == '\n') goto backtrack;
+            if (instruction->op == OP_CLASS &&
+                test_bit(instruction->class_bits, (unsigned)c) == instruction->value) {
+                goto backtrack;
+            }
+            text_advance(reader, &pos, c);
             break;
         }
-
-        cur_pos = start_pos;
-        memset(local_groups, 0, sizeof(local_groups));
-        local_groups[0].start = start_pos;
-
-        match_res = match_node(tr, regex->root, &cur_pos, local_groups, 0);
-        if (match_res < 0) {
-            set_error("Stack overflow during matching phase.");
-            return match_res;
+        case OP_JUMP:
+            break;
+        case OP_SPLIT:
+        case OP_REPEAT: {
+            int is_repeat = instruction->op == OP_REPEAT;
+            StackEntry entry = {
+                .target = instruction->alternate, .pos = pos, .repeat = repeat,
+                .type = is_repeat ? SAVE_REPEAT : SAVE_CHOICE
+            };
+            if (!push_entry(&used, entry)) return -2;
+            if (is_repeat) repeat = used - 1;
+            break;
         }
-        if (match_res > 0) {
-            int i;
-            local_groups[0].end = cur_pos;
-            for (i = 0; i < 8; i++) {
-                g_regexCaptureGroups[i] = local_groups[i];
+        case OP_REPEAT_END: {
+            const StackEntry *start = &s_stack[repeat];
+            repeat = start->repeat;
+            if (pos.location.line == start->pos.location.line &&
+                pos.location.column == start->pos.location.column) {
+                // An empty iteration can succeed once. Skip the loop edge.
+                pc = instruction->alternate;
+                continue;
             }
-            g_regexNumCaptureGroups = 1 + regex->num_capture_groups;
+            break;
+        }
+        case OP_CAPTURE_START:
+        case OP_CAPTURE_END: {
+            RegexCaptureGroup *group = &captures[instruction->value];
+            int is_start = instruction->op == OP_CAPTURE_START;
+            RegexLocation *location = is_start ? &group->start : &group->end;
+            if (used > base) {
+                StackEntry entry = {
+                    .target = instruction->value, .pos = {.location = *location},
+                    .type = is_start ? SAVE_CAPTURE_START : SAVE_CAPTURE_END
+                };
+                if (!push_entry(&used, entry)) return -2;
+            }
+            *location = pos.location;
+            break;
+        }
+        case OP_MATCH:
+            captures[0].end = pos.location;
             return 1;
         }
+        pc = instruction->next;
+        continue;
 
-        line_len = 0;
-        text_reader_get_line(tr, start_pos.line, &line_len);
-        if (start_pos.column <= line_len + 1) {
-            start_pos.column++;
-            if (start_pos.column > line_len + 1) {
-                start_pos.line++;
-                start_pos.column = 1;
+    backtrack:
+        pc = NO_TARGET;
+        while (used > base) {
+            const StackEntry *entry = &s_stack[--used];
+            if (entry->type == SAVE_CAPTURE_START) {
+                captures[entry->target].start = entry->pos.location;
+            } else if (entry->type == SAVE_CAPTURE_END) {
+                captures[entry->target].end = entry->pos.location;
+            } else if (entry->target != NO_TARGET) {
+                pc = entry->target;
+                pos = entry->pos;
+                repeat = entry->repeat;
+                break;
             }
         }
-        else {
-            start_pos.line++;
-            start_pos.column = 1;
-        }
+        if (pc == NO_TARGET) return 0;
     }
+}
 
+static void clear_captures(void) {
     g_regexNumCaptureGroups = 0;
     memset(g_regexCaptureGroups, 0, sizeof(g_regexCaptureGroups));
-    return 0;
 }
 
-int regex_search(const CompiledRegex *regex, char const *haystack, unsigned haystack_len) {
-    TextReader tr;
-    if (!regex) {
-        set_error("Null compiled regex passed to regex_search.");
+static int execute_search(const CompiledRegex *regex, TextReader *reader) {
+    TextPosition start = {.location = {1, 1}};
+    for (;;) {
+        RegexCaptureGroup captures[8] = {0};
+        captures[0].start = start.location;
+        int result = match_at(regex, reader, start, captures);
+        if (result < 0) {
+            clear_captures();
+            set_error("Stack overflow during matching phase.");
+            return result;
+        }
+        if (result > 0) {
+            memcpy(g_regexCaptureGroups, captures, sizeof(captures));
+            g_regexNumCaptureGroups = 1 + regex->num_capture_groups;
+            return result;
+        }
+
+        int c = text_get_char(reader, start);
+        if (c < 0) {
+            clear_captures();
+            return 0;
+        }
+        text_advance(reader, &start, c);
+    }
+}
+
+static void reset_search_results(void) {
+    s_error_buf[0] = '\0';
+    clear_captures();
+}
+
+int regex_search(const CompiledRegex *regex, const char *haystack, unsigned haystack_len) {
+    reset_search_results();
+    if (!regex || (!haystack && haystack_len)) {
+        set_error("Invalid arguments to regex_search.");
         return -1;
     }
-    text_reader_init_haystack(&tr, haystack, haystack_len);
-    return execute_search(regex, &tr);
+
+    TextReader reader = {.haystack = haystack, .haystack_len = haystack_len};
+    return execute_search(regex, &reader);
 }
 
-int regex_search_with_callback(const CompiledRegex *regex,
-    RegexGetLineCallback callback,
-    void *user_data) {
-    TextReader tr;
+int regex_search_with_callback(const CompiledRegex *regex, RegexGetLineCallback callback,
+                               void *user_data) {
+    reset_search_results();
     if (!regex || !callback) {
         set_error("Null arguments passed to regex_search_with_callback.");
         return -1;
     }
-    text_reader_init_callback(&tr, callback, user_data);
-    return execute_search(regex, &tr);
+
+    TextReader reader = {.callback = callback, .user_data = user_data};
+    return execute_search(regex, &reader);
 }
