@@ -24,15 +24,17 @@ static void expect_status(int actual, int expected) {
     }
 }
 
+static void expect_capture(int index, RegexCaptureGroup expected) {
+    RegexCaptureGroup actual = g_regexCaptureGroups[index];
+    assert(actual.start.line == expected.start.line);
+    assert(actual.start.column == expected.start.column);
+    assert(actual.end.line == expected.end.line);
+    assert(actual.end.column == expected.end.column);
+}
+
 static void expect_captures(int count, const RegexCaptureGroup *expected) {
     assert(g_regexNumCaptureGroups == count);
-    for (int i = 0; i < count; ++i) {
-        RegexCaptureGroup actual = g_regexCaptureGroups[i];
-        assert(actual.start.line == expected[i].start.line);
-        assert(actual.start.column == expected[i].start.column);
-        assert(actual.end.line == expected[i].end.line);
-        assert(actual.end.column == expected[i].end.column);
-    }
+    for (int i = 0; i < count; ++i) expect_capture(i, expected[i]);
 }
 
 static void expect_match(const char *pattern, const char *text, int count,
@@ -74,11 +76,119 @@ static void test_repeated_capture(void) {
     expect_match("(a)+", "aa", 2, captures);
 }
 
+static void test_match_order(void) {
+    const RegexCaptureGroup short_match[] = {{{1, 2}, {1, 3}}};
+    const RegexCaptureGroup long_match[] = {{{1, 2}, {1, 4}}};
+    expect_match("a|ab", "xab", 1, short_match);
+    expect_match("ab|a", "xab", 1, long_match);
+    expect_match("b|ab", "xab", 1, long_match);
+}
+
+static void test_failed_branch_restores_captures(void) {
+    const RegexCaptureGroup captures[] = {
+        {{1, 1}, {1, 4}}, {{1, 1}, {1, 3}}, {{0, 0}, {0, 0}}, {{0, 0}, {0, 0}}
+    };
+    expect_match("(a(b)c|ab)(d)?e", "abe", 4, captures);
+}
+
+static void test_nested_capture_survives_later_iteration(void) {
+    const RegexCaptureGroup captures[] = {
+        {{1, 1}, {1, 5}}, {{1, 3}, {1, 4}}, {{1, 2}, {1, 3}}
+    };
+    expect_match("(a(b)?)+c", "abac", 3, captures);
+}
+
+static void test_capture_group_limit(void) {
+    const RegexCaptureGroup captures[] = {
+        {{1, 1}, {1, 8}},
+        {{1, 1}, {1, 2}}, {{1, 2}, {1, 3}}, {{1, 3}, {1, 4}}, {{1, 4}, {1, 5}},
+        {{1, 5}, {1, 6}}, {{1, 6}, {1, 7}}, {{1, 7}, {1, 8}}
+    };
+    expect_match("(a)(b)(c)(d)(e)(f)(g)", "abcdefg", 8, captures);
+}
+
 static void test_invalid_patterns(void) {
-    assert(regex_compile("a)junk") == NULL);
+    const char *patterns[] = {
+        "a)junk", "*a", "a**", "(a", "[ab", "[z-a]", "[a-\\d]", "a\\",
+        "(a)(b)(c)(d)(e)(f)(g)(h)"
+    };
+    for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); ++i) {
+        CompiledRegex *regex = regex_compile(patterns[i]);
+        if (regex || !regex_get_error()[0]) {
+            fprintf(stderr, "Expected compilation to reject pattern %s with an error\n", patterns[i]);
+            exit(EXIT_FAILURE);
+        }
+    }
+}
+
+static void test_character_classes_and_escapes(void) {
+    const struct {
+        const char *pattern;
+        const char *text;
+        unsigned start;
+        unsigned end;
+    } cases[] = {
+        {"[A-C0-2]+", "zB20x", 2, 5},
+        {"[^0-9]+", "12ab3", 3, 5},
+        {"\\d\\w\\s", "!7_\t", 2, 5},
+        {"\\D\\W\\S", "7a!x", 2, 5},
+        {"[\\d_]+", "a_72b", 2, 5},
+        {"[]-]+", "a]-b", 2, 4},
+        {"\\+\\?", "x+?z", 2, 4},
+        {"\\t[\\r]", "a\t\rb", 2, 4},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const RegexCaptureGroup capture = {{1, cases[i].start}, {1, cases[i].end}};
+        expect_match(cases[i].pattern, cases[i].text, 1, &capture);
+    }
+}
+
+static void test_empty_input_and_empty_matches(void) {
+    const RegexCaptureGroup empty[] = {{{1, 1}, {1, 1}}};
+    expect_match("", "abc", 1, empty);
+    expect_match("a|", "", 1, empty);
+
+    CompiledRegex *regex = compile("a?");
+    expect_status(regex_search(regex, NULL, 0), 1);
+    expect_captures(1, empty);
+    regex_free(regex);
+}
+
+static void expect_no_captures(void) {
+    assert(g_regexNumCaptureGroups == 0);
+    for (int i = 0; i < 8; ++i) expect_capture(i, (RegexCaptureGroup){0});
+}
+
+static void test_search_result_is_reset(void) {
+    CompiledRegex *regex = compile("(a)");
+    const RegexCaptureGroup captures[] = {{{1, 1}, {1, 2}}, {{1, 1}, {1, 2}}};
+    expect_status(regex_search(regex, "a", 1), 1);
+    expect_captures(2, captures);
+
+    expect_status(regex_search(regex, "", 0), 0);
+    expect_no_captures();
+
+    expect_status(regex_search(regex, "a", 1), 1);
+    expect_status(regex_search(regex, NULL, 1), -1);
     assert(regex_get_error()[0]);
-    assert(regex_compile("*a") == NULL);
-    assert(regex_get_error()[0]);
+    expect_no_captures();
+    regex_free(regex);
+}
+
+static void test_length_delimited_bytes(void) {
+    const char bytes[] = {'a', '\0', '\xe9', 'z'};
+    CompiledRegex *regex = compile("\xe9z");
+    expect_status(regex_search(regex, bytes, sizeof(bytes)), 1);
+    const RegexCaptureGroup suffix[] = {{{1, 3}, {1, 5}}};
+    expect_captures(1, suffix);
+    expect_status(regex_search(regex, bytes, sizeof(bytes) - 1), 0);
+    regex_free(regex);
+
+    regex = compile("a(.)[\xe0-\xff]z");
+    expect_status(regex_search(regex, bytes, sizeof(bytes)), 1);
+    const RegexCaptureGroup binary[] = {{{1, 1}, {1, 5}}, {{1, 2}, {1, 3}}};
+    expect_captures(2, binary);
+    regex_free(regex);
 }
 
 static void test_quantifier_depth_error(void) {
@@ -315,20 +425,49 @@ static const char *get_performance_line(unsigned line, unsigned *length, void *d
     return text.bytes + offset;
 }
 
+static void expect_flat_and_callback(const char *pattern, Text text, int count,
+                                     const RegexCaptureGroup *captures) {
+    unsigned line_count;
+    Text *lines = index_lines(text, &line_count);
+    CorpusSearch search = {
+        .regex = compile(pattern), .lines = lines, .line_count = line_count
+    };
+    int status = count > 0;
+    expect_status(regex_search(search.regex, text.bytes, text.length), status);
+    expect_captures(count, captures);
+    expect_status(regex_search_with_callback(search.regex, get_performance_line, &search), status);
+    expect_captures(count, captures);
+    regex_free(search.regex);
+    free(lines);
+}
+
 static void test_literal_prefix_skips_failed_candidates(void) {
     const char bytes[] = "immX\r\nimimmense\r\n";
     const RegexCaptureGroup captures[] = {{{2, 3}, {2, 10}}};
-    expect_match("imm.*nse", bytes, 1, captures);
+    expect_flat_and_callback("imm.*nse", (Text){bytes, sizeof(bytes) - 1}, 1, captures);
+}
 
-    unsigned line_count;
-    Text *lines = index_lines((Text){bytes, sizeof(bytes) - 1}, &line_count);
-    CorpusSearch search = {
-        .regex = compile("imm.*nse"), .lines = lines, .line_count = line_count
+static void test_dot_stops_at_line_breaks(void) {
+    const char bytes[] = "imm\r\nnse\nimm\nnse";
+    expect_flat_and_callback("imm.*nse", (Text){bytes, sizeof(bytes) - 1}, 0, NULL);
+}
+
+static void test_capture_includes_final_newline(void) {
+    const char bytes[] = "a\r\n\nb\r\n";
+    const RegexCaptureGroup captures[] = {{{1, 1}, {4, 1}}, {{3, 1}, {4, 1}}};
+    expect_flat_and_callback("a\\n\\n(b\\n)", (Text){bytes, sizeof(bytes) - 1}, 2, captures);
+}
+
+static void test_callback_backtracks_across_evicted_lines(void) {
+    enum { LINE_BREAKS = 130 };
+    char bytes[LINE_BREAKS + 2];
+    bytes[0] = 'a';
+    memset(bytes + 1, '\n', LINE_BREAKS);
+    bytes[sizeof(bytes) - 1] = 'Z';
+    const RegexCaptureGroup captures[] = {
+        {{1, 1}, {LINE_BREAKS + 1, 2}}, {{1, 1}, {LINE_BREAKS + 1, 2}}
     };
-    expect_status(regex_search_with_callback(search.regex, get_performance_line, &search), 1);
-    expect_captures(1, captures);
-    regex_free(search.regex);
-    free(lines);
+    expect_flat_and_callback("(a\\s*X|a\\s*Z)", (Text){bytes, sizeof(bytes)}, 2, captures);
 }
 
 static void search_all_matches(void *data) {
@@ -448,13 +587,24 @@ int main(void) {
     RUN(test_repeat_past_127_characters);
     RUN(test_long_repeat_keeps_leftmost_start);
     RUN(test_repeated_capture);
+    RUN(test_match_order);
+    RUN(test_failed_branch_restores_captures);
+    RUN(test_nested_capture_survives_later_iteration);
+    RUN(test_capture_group_limit);
     RUN(test_invalid_patterns);
+    RUN(test_character_classes_and_escapes);
+    RUN(test_empty_input_and_empty_matches);
+    RUN(test_search_result_is_reset);
+    RUN(test_length_delimited_bytes);
     RUN(test_quantifier_depth_error);
     RUN(test_lone_carriage_return);
     RUN(test_empty_repeat);
     RUN(test_nested_callback_search);
     RUN(test_crlf);
     RUN(test_literal_prefix_skips_failed_candidates);
+    RUN(test_dot_stops_at_line_breaks);
+    RUN(test_capture_includes_final_newline);
+    RUN(test_callback_backtracks_across_evicted_lines);
     RUN(test_backtracking_scales_with_repeat_length);
     RUN(test_sherlock_throughput);
     RUN(test_compile_scales_with_alternation_count);
