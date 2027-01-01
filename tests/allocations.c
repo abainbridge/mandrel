@@ -39,20 +39,54 @@ void __wrap_free(void *pointer) {
     __real_free(pointer);
 }
 
-int main(int argc, char **argv) {
-    if (argc != 5) return 2;
-    fail_at = (unsigned)strtoul(argv[1], NULL, 10);
+static unsigned check_compile(const char *pattern, const char *match, const char *miss,
+                              unsigned failing_allocation) {
+    fail_at = failing_allocation;
+    allocation_attempts = 0;
 
-    CompiledRegex *regex = regex_compile(argv[2]);
-    int valid = 0;
+    CompiledRegex *regex = regex_compile(pattern);
+    int valid;
     if (regex) {
-        int match = regex_search(regex, argv[3], (unsigned)strlen(argv[3]));
-        int miss = regex_search(regex, argv[4], (unsigned)strlen(argv[4]));
-        valid = match == 1 && miss == 0;
+        int match_status = regex_search(regex, match, (unsigned)strlen(match));
+        int miss_status = regex_search(regex, miss, (unsigned)strlen(miss));
+        valid = match_status == 1 && miss_status == 0;
         regex_free(regex);
     } else {
         valid = fail_at != 0 && regex_get_error()[0] != '\0';
     }
-    printf("%u %u %d\n", allocation_attempts, live_allocations, valid);
-    return 0;
+    if (!valid || live_allocations) {
+        fprintf(stderr, "Pattern \"%s\", failing allocation %u: %s; %u live allocations\n",
+                pattern, fail_at, valid ? "valid result" : "invalid result", live_allocations);
+        exit(EXIT_FAILURE);
+    }
+    return allocation_attempts;
+}
+
+int main(void) {
+    puts("test_compile_free_releases_every_allocation");
+    fflush(stdout);
+    check_compile("abc", "abc", "c", 0);
+
+    puts("test_allocation_failure_preserves_compile_contract");
+    fflush(stdout);
+    const struct {
+        const char *pattern;
+        const char *match;
+        const char *miss;
+    } cases[] = {
+        {"(a)", "a", "b"},
+        {"abc", "abc", "c"},
+        {"a|b", "b", "c"},
+        {"a+", "aaa", "b"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const char *pattern = cases[i].pattern;
+        const char *match = cases[i].match;
+        const char *miss = cases[i].miss;
+        unsigned attempts = check_compile(pattern, match, miss, 0);
+        for (unsigned n = 1; n <= attempts; ++n) {
+            check_compile(pattern, match, miss, n);
+        }
+    }
+    return EXIT_SUCCESS;
 }
