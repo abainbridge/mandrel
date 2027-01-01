@@ -1,5 +1,3 @@
-# rugex
-
 A rubbish regular expression library
 
 Vibe coded this yesterday. The idea is to create something with 80% of the
